@@ -19,13 +19,21 @@ const generateToken = (userId) => {
     );
 };
 
-const validateSignupInput = (firstName, lastName, email, password) => {
+const validateSignupInput = (firstName, lastName, email, password, dateOfBirth, sex) => {
     const errors = [];
     
     if (!firstName?.trim()) errors.push('First name is required');
     if (!lastName?.trim()) errors.push('Last name is required');
     if (!email?.trim()) errors.push('Email is required');
     if (!password) errors.push('Password is required');
+    
+    if (dateOfBirth && Number.isNaN(new Date(dateOfBirth).getTime())) {
+        errors.push('Invalid date of birth');
+    }
+
+    if (sex && !['male', 'female', 'other', 'prefer_not_to_say'].includes(sex)) {
+        errors.push('Invalid sex value');
+    }
     
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (email && !emailRegex.test(email)) {
@@ -41,9 +49,9 @@ const validateSignupInput = (firstName, lastName, email, password) => {
 
 const signupController = async (req, res) => {
     try {
-        const { firstName, lastName, email, password } = req.body;
+        const { firstName, lastName, email, password, dateOfBirth, sex } = req.body;
 
-        const validationErrors = validateSignupInput(firstName, lastName, email, password);
+        const validationErrors = validateSignupInput(firstName, lastName, email, password, dateOfBirth, sex);
         if (validationErrors.length > 0) {
             return res.status(400).json({
                 message: "Validation failed",
@@ -68,6 +76,8 @@ const signupController = async (req, res) => {
             lastName: lastName.trim(),
             email: normalizedEmail,
             password: hashedPassword,
+            dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : undefined,
+            sex: sex || 'prefer_not_to_say',
             type: 'user',
             isVerified: false
         });

@@ -3,7 +3,7 @@ import userModel from "../models/userModel.js";
 
 export const addVital = async (req, res) => {
   try {
-    const { systolic, diastolic, sugar, weight, when, note } = req.body;
+    const { systolic, diastolic, sugar, weight, bmi, age, sex, when, note } = req.body;
 
     const newVital = new vitalModel({
       user: req.user?.id,
@@ -11,6 +11,9 @@ export const addVital = async (req, res) => {
       diastolic,
       sugar,
       weight,
+      bmi,
+      age,
+      sex,
       when,
       note,
     });

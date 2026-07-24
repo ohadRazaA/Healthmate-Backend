@@ -6,6 +6,12 @@ const userSchema = new mongoose.Schema(
     lastName: { type: String, required: true },
     email: { type: String, required: true, unique: true },
     password: { type: String, required: true, select: false },
+    dateOfBirth: { type: Date },
+    sex: {
+      type: String,
+      enum: ["male", "female"],
+      default: "male",
+    },
     members: [{ type: mongoose.Schema.Types.ObjectId, ref: "Member" }],
     type: {
       type: String,
