@@ -1,7 +1,7 @@
 import express from "express";
 import { authMiddleware } from "../../middlewares/auth.js";
 import upload from "../../middlewares/multer.js";
-import { uploadReport, getFileInsights, queryReport } from "../../controllers/reportController.js";
+import { uploadReport, getFileInsights, queryReport, analyzeReport } from "../../controllers/reportController.js";
 
 const router = express.Router();
 
@@ -18,6 +18,7 @@ const uploadSingle = (req, res, next) => {
 
 router.post("/upload-report", authMiddleware, uploadSingle, uploadReport);
 router.get("/file/:id", authMiddleware, getFileInsights);
+router.post("/file/:id/analyze", authMiddleware, analyzeReport);
 router.post("/file/:id/query", authMiddleware, queryReport);
 
 export default router;

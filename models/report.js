@@ -33,6 +33,12 @@ const reportSchema = new mongoose.Schema(
         fileType: { type: String }, // cloudinary resource_type: "image" | "raw"
         originalFileName: { type: String, trim: true },
 
+        // Persisted at upload time so analysis can be triggered later, independently, without
+        // re-fetching/re-parsing the file — see controllers/reportController.js (analyzeReport).
+        extractedText: { type: String, default: "" },
+        pdfTextUsable: { type: Boolean, default: false },
+        isImageUpload: { type: Boolean, default: false },
+
         status: {
             type: String,
             enum: ["uploaded", "processing", "analyzed", "failed"],

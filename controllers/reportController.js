@@ -3,10 +3,20 @@ import { cloudinaryUploader } from "../config/cloudinary.js";
 import reportModel from "../models/report.js";
 import userModel from "../models/userModel.js";
 import { extractPdfText } from "../utils/pdfText.js";
-import { analyzeReport } from "../utils/reportAnalysis.js";
+import { analyzeReport as runReportAnalysis } from "../utils/reportAnalysis.js";
 import { answerReportQuestionWithHistory } from "../utils/reportChat.js";
+import { runInBackground } from "../utils/backgroundTask.js";
 
 const REPORT_TYPES = ["Lab", "X-ray", "Ultrasound", "Prescription", "Other"];
+
+// How long we hold the request open waiting for analysis before switching to "accepted, poll for
+// it" mode — same idea as predictionController's INLINE_WAIT_MS. AI report analysis is an LLM
+// call (can genuinely take 5-15s), so this is more likely to hit than the risk-model one is.
+const INLINE_WAIT_MS = 8000;
+
+function timeoutAfter(ms) {
+    return new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), ms));
+}
 
 const uploadBufferToCloudinary = (buffer, options) =>
     new Promise((resolve, reject) => {
@@ -70,40 +80,23 @@ export const uploadReport = async (req, res) => {
             filePublicId: result.public_id,
             fileType: result.resource_type,
             originalFileName: req.file.originalname,
-            // Set straight to "processing" — analysis kicks off right after this saves,
-            // and the frontend already knows how to show a "we're analyzing this" state.
-            status: "processing",
+            // Persisted now so /file/:id/analyze can run later without re-touching Cloudinary or
+            // re-parsing the PDF — upload and analysis are two independent requests/failure
+            // domains (see analyzeReport below).
+            extractedText: isPdf && pdfTextUsable ? extractedText : "",
+            pdfTextUsable: isPdf ? pdfTextUsable : false,
+            isImageUpload: !isPdf,
+            // Upload is done as soon as this saves — analysis is a separate step the frontend
+            // triggers right after (or the user retries later), not something kicked off here.
+            status: "uploaded",
         });
 
         const saved = await newReport.save();
 
         await userModel.findByIdAndUpdate(req.user.id, { $push: { reports: saved._id } });
 
-        // Respond right away — don't make the user wait for the AI call. The analysis below
-        // runs after this and updates the report's status/fields once it's done; the frontend
-        // reads the latest state via GET /health/file/:id.
-        //
-        // IMPORTANT (serverless caveat): this "fire and forget" pattern relies on the Node
-        // process staying alive after the response is sent, which is true for a normal long
-        // running server (e.g. `npm run dev`). This repo also has a vercel.json, and on Vercel
-        // (and similar serverless hosts) a function can be frozen/killed right after it responds,
-        // so this background call is NOT guaranteed to finish there. If/when this actually
-        // deploys to Vercel, the fix is either awaiting the analysis before responding (users
-        // wait a few seconds longer) or moving analysis into a proper queue/cron job — flag it
-        // and we can decide which.
-        analyzeReport({
-            reportId: saved._id,
-            extractedText: isPdf && pdfTextUsable ? extractedText : "",
-            reportType: newReport.type,
-            title: newReport.title,
-            notes: newReport.notes,
-            isImageUpload: !isPdf,
-        }).catch((err) => {
-            console.error(`Unexpected error kicking off analysis for report ${saved._id}:`, err.message);
-        });
-
         return res.status(201).json({
-            message: "Report uploaded successfully. Analyzing now.",
+            message: "Report uploaded successfully.",
             data: saved,
         });
     } catch (error) {
@@ -116,6 +109,65 @@ export const uploadReport = async (req, res) => {
         }
         return res.status(500).json({
             message: "Server error. Could not upload report.",
+            errors: error.message,
+        });
+    }
+};
+
+// POST /api/health/file/:id/analyze
+// Separated from uploadReport on purpose:
+//   - Upload (Cloudinary + DB write) and analysis (LLM call) are different failure domains — a
+//     slow/down AI provider should never make the file upload itself fail or time out.
+//   - It's re-triggerable: a "failed" or still-"uploaded" report can be retried from the UI
+//     without re-uploading the file.
+//   - Same Vercel-safe hybrid pattern as POST /predict (see predictionController.js): race the
+//     analysis against INLINE_WAIT_MS. If it finishes first, respond with the completed report
+//     directly. If not, hand the still-running promise to `waitUntil` and respond 202 so the
+//     frontend can poll GET /file/:id (it already polls while status === "processing").
+export const analyzeReport = async (req, res) => {
+    try {
+        const report = await reportModel.findOne({ _id: req.params.id, user: req.user.id });
+        if (!report) {
+            return res.status(404).json({ message: "Report not found." });
+        }
+        if (report.status === "processing") {
+            return res.status(409).json({ message: "This report is already being analyzed." });
+        }
+
+        report.status = "processing";
+        report.analysisError = "";
+        await report.save();
+
+        const work = runReportAnalysis({
+            reportId: report._id,
+            extractedText: report.extractedText,
+            reportType: report.type,
+            title: report.title,
+            notes: report.notes,
+            isImageUpload: report.isImageUpload,
+        });
+
+        const outcome = await Promise.race([work, timeoutAfter(INLINE_WAIT_MS)]);
+
+        if (outcome?.timedOut) {
+            await runInBackground(work);
+            return res.status(202).json({
+                message: "Analysis started. Poll GET /health/file/:id for the result.",
+                data: { _id: report._id, status: "processing" },
+            });
+        }
+
+        const updated = await reportModel.findById(report._id);
+        return res.status(updated.status === "failed" ? 502 : 200).json({
+            message: updated.status === "failed" ? "Analysis failed." : "Analysis complete.",
+            data: updated,
+        });
+    } catch (error) {
+        if (error.name === "CastError") {
+            return res.status(400).json({ message: "Invalid report id." });
+        }
+        return res.status(500).json({
+            message: "Server error. Could not analyze report.",
             errors: error.message,
         });
     }

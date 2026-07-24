@@ -14,8 +14,21 @@ export const getDashboard = async (req, res) => {
                 message: "User not found"
             });
         }
+
+        // populate() returns docs in the order of the ObjectId refs stored on the user doc,
+        // which is insertion/push order (oldest first) — NOT newest first. The frontend assumes
+        // index 0 is the most recent (e.g. Dashboard.jsx's `latest = vitals[0]`), so without this
+        // sort it was showing the oldest vital/report as "latest" instead of the newest.
+        const sortedUser = user.toObject();
+        sortedUser.vitals = [...sortedUser.vitals].sort(
+            (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+        );
+        sortedUser.reports = [...sortedUser.reports].sort(
+            (a, b) => new Date(b.date || b.createdAt) - new Date(a.date || a.createdAt)
+        );
+
         res.status(200).json({
-            data: user
+            data: sortedUser
         });
     } catch (error) {
         console.error('Get user error:', error);
