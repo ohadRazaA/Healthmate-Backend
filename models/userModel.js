@@ -25,8 +25,12 @@ const userSchema = new mongoose.Schema(
       default: "https://res.cloudinary.com/doxunnujg/image/upload/v1766140938/hi_fk5gyf.png",
       set: v => (v === '' ? undefined : v),
     },
-    vitals: [{ type: mongoose.Schema.Types.ObjectId, ref: "Vital" }],
-    reports: [{ type: mongoose.Schema.Types.ObjectId, ref: "Report" }],
+    // NOTE: vitals/reports are intentionally NOT stored as arrays here. Every vital/report doc
+    // already has a `user` ref (see models/vital.js, models/report.js) — querying those
+    // collections directly (as userController.getDashboard/getTimeline do) scales to any amount
+    // of history. An array here would grow forever and risk hitting MongoDB's 16MB document
+    // limit for long-lived accounts, and would force every dashboard load to pull the user's
+    // *entire* history into memory just to read the last few records.
   },
   { timestamps: true }
 );

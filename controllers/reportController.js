@@ -1,11 +1,11 @@
-import { Readable } from "stream";
+import fs from "fs/promises";
 import { cloudinaryUploader } from "../config/cloudinary.js";
 import reportModel from "../models/report.js";
-import userModel from "../models/userModel.js";
 import { extractPdfText } from "../utils/pdfText.js";
 import { analyzeReport as runReportAnalysis } from "../utils/reportAnalysis.js";
 import { answerReportQuestionWithHistory } from "../utils/reportChat.js";
 import { runInBackground } from "../utils/backgroundTask.js";
+import { successResponse, errorResponse } from "../utils/apiResponse.js";
 
 const REPORT_TYPES = ["Lab", "X-ray", "Ultrasound", "Prescription", "Other"];
 
@@ -18,52 +18,53 @@ function timeoutAfter(ms) {
     return new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), ms));
 }
 
-const uploadBufferToCloudinary = (buffer, options) =>
-    new Promise((resolve, reject) => {
-        const uploadStream = cloudinaryUploader.upload_stream(options, (error, result) => {
-            if (error) return reject(error);
-            resolve(result);
-        });
-        Readable.from(buffer).pipe(uploadStream);
-    });
-
 // POST /api/health/upload-report
+//
+// Uses disk-backed multer (see middlewares/multer.js) instead of memoryStorage — the incoming
+// file streams to a temp path on disk as multer parses it, instead of accumulating as a Buffer
+// in process heap. Under concurrent uploads or large PDFs, memoryStorage's peak RSS scales with
+// (concurrent uploads × file size); disk storage's does not, since the OS/filesystem — not the
+// Node heap — absorbs the data in flight. `cloudinaryUploader.upload(path, ...)` streams straight
+// from that temp file too, rather than us re-reading it into a buffer for the upload step.
+//
+// The one place we still read the whole file into memory is PDF text extraction below, because
+// pdf-parse's API takes a Buffer — but that's a single bounded read (capped at multer's 10MB file
+// limit) for the one request being handled, not the systemic "N concurrent uploads all buffered
+// at once before the controller even runs" problem this change fixes.
+//
+// Works unchanged on Vercel: `os.tmpdir()` (what multer's diskStorage below writes to) resolves
+// to `/tmp`, which is writable in Vercel's Node runtime (ephemeral per invocation, several hundred
+// MB available) — this is the standard place to stage a file before shipping it elsewhere.
 export const uploadReport = async (req, res) => {
+    let tempFilePath = null;
     try {
         if (!req.file) {
-            return res.status(400).json({
-                message: "No file uploaded. Attach a file under the 'file' field.",
-            });
+            return errorResponse(res, 400, "No file uploaded. Attach a file under the 'file' field.");
         }
+        tempFilePath = req.file.path;
 
         const { reportType, date, notes, title } = req.body;
 
         if (reportType && !REPORT_TYPES.includes(reportType)) {
-            return res.status(400).json({
-                message: "Validation failed.",
-                errors: { reportType: `Must be one of: ${REPORT_TYPES.join(", ")}` },
-            });
+            return errorResponse(res, 400, "Validation failed.", { reportType: `Must be one of: ${REPORT_TYPES.join(", ")}` });
         }
 
         const parsedDate = date ? new Date(date) : new Date();
         if (isNaN(parsedDate.getTime())) {
-            return res.status(400).json({
-                message: "Validation failed.",
-                errors: { date: "Could not parse the provided date." },
-            });
+            return errorResponse(res, 400, "Validation failed.", { date: "Could not parse the provided date." });
         }
 
         // PDFs are stored as Cloudinary "raw" resources; images as "image" resources.
         const isPdf = req.file.mimetype === "application/pdf";
         const resourceType = isPdf ? "raw" : "image";
 
-        // For PDFs, pull out the text now (from the buffer we already have in memory) so it's
-        // ready to hand to OpenRouter — no need to re-download the file from Cloudinary later.
+        // For PDFs, pull out the text now so it's ready to hand to OpenRouter later — no need to
+        // re-download the file from Cloudinary when /file/:id/analyze runs.
         const { text: extractedText, usable: pdfTextUsable } = isPdf
-            ? await extractPdfText(req.file.buffer)
+            ? await extractPdfText(await fs.readFile(tempFilePath))
             : { text: "", usable: false };
 
-        const result = await uploadBufferToCloudinary(req.file.buffer, {
+        const result = await cloudinaryUploader.upload(tempFilePath, {
             folder: `healthmate/reports/${req.user.id}`,
             resource_type: resourceType,
             use_filename: true,
@@ -93,24 +94,27 @@ export const uploadReport = async (req, res) => {
 
         const saved = await newReport.save();
 
-        await userModel.findByIdAndUpdate(req.user.id, { $push: { reports: saved._id } });
+        // NOTE: no longer $push-ing this id onto user.reports — that array was removed from
+        // userModel (unbounded growth risk, see models/userModel.js). reportModel already
+        // carries `user`, which is all getDashboard/getTimeline need to query it directly.
 
-        return res.status(201).json({
-            message: "Report uploaded successfully.",
-            data: saved,
-        });
+        return successResponse(res, 201, "Report uploaded successfully.", saved);
     } catch (error) {
         if (error.name === "ValidationError") {
             const errors = {};
             Object.keys(error.errors).forEach((field) => {
                 errors[field] = error.errors[field].message;
             });
-            return res.status(400).json({ message: "Validation failed.", errors });
+            return errorResponse(res, 400, "Validation failed.", errors);
         }
-        return res.status(500).json({
-            message: "Server error. Could not upload report.",
-            errors: error.message,
-        });
+        return errorResponse(res, 500, "Server error. Could not upload report.", error.message);
+    } finally {
+        // /tmp is ephemeral and cleaned up between Vercel invocations regardless, but on a plain
+        // long-running Node server this directory would otherwise accumulate every upload ever
+        // made — always clean up explicitly rather than relying on the platform.
+        if (tempFilePath) {
+            await fs.unlink(tempFilePath).catch(() => {});
+        }
     }
 };
 
@@ -128,10 +132,10 @@ export const analyzeReport = async (req, res) => {
     try {
         const report = await reportModel.findOne({ _id: req.params.id, user: req.user.id });
         if (!report) {
-            return res.status(404).json({ message: "Report not found." });
+            return errorResponse(res, 404, "Report not found.");
         }
         if (report.status === "processing") {
-            return res.status(409).json({ message: "This report is already being analyzed." });
+            return errorResponse(res, 409, "This report is already being analyzed.");
         }
 
         report.status = "processing";
@@ -151,25 +155,23 @@ export const analyzeReport = async (req, res) => {
 
         if (outcome?.timedOut) {
             await runInBackground(work);
-            return res.status(202).json({
-                message: "Analysis started. Poll GET /health/file/:id for the result.",
-                data: { _id: report._id, status: "processing" },
-            });
+            return successResponse(
+                res,
+                202,
+                "Analysis started. Poll GET /health/file/:id for the result.",
+                { _id: report._id, status: "processing" }
+            );
         }
 
         const updated = await reportModel.findById(report._id);
-        return res.status(updated.status === "failed" ? 502 : 200).json({
-            message: updated.status === "failed" ? "Analysis failed." : "Analysis complete.",
-            data: updated,
-        });
+        return updated.status === "failed"
+            ? errorResponse(res, 502, "Analysis failed.", updated.analysisError, { data: updated })
+            : successResponse(res, 200, "Analysis complete.", updated);
     } catch (error) {
         if (error.name === "CastError") {
-            return res.status(400).json({ message: "Invalid report id." });
+            return errorResponse(res, 400, "Invalid report id.");
         }
-        return res.status(500).json({
-            message: "Server error. Could not analyze report.",
-            errors: error.message,
-        });
+        return errorResponse(res, 500, "Server error. Could not analyze report.", error.message);
     }
 };
 
@@ -178,20 +180,14 @@ export const getFileInsights = async (req, res) => {
     try {
         const report = await reportModel.findOne({ _id: req.params.id, user: req.user.id });
         if (!report) {
-            return res.status(404).json({ message: "Report not found." });
+            return errorResponse(res, 404, "Report not found.");
         }
-        return res.status(200).json({
-            message: "Report retrieved successfully.",
-            data: report,
-        });
+        return successResponse(res, 200, "Report retrieved successfully.", report);
     } catch (error) {
         if (error.name === "CastError") {
-            return res.status(400).json({ message: "Invalid report id." });
+            return errorResponse(res, 400, "Invalid report id.");
         }
-        return res.status(500).json({
-            message: "Server error. Could not retrieve report.",
-            errors: error.message,
-        });
+        return errorResponse(res, 500, "Server error. Could not retrieve report.", error.message);
     }
 };
 
@@ -203,38 +199,47 @@ export const queryReport = async (req, res) => {
     try {
         const { question } = req.body;
         if (!question || !question.trim()) {
-            return res.status(400).json({ message: "A question is required." });
+            return errorResponse(res, 400, "A question is required.");
         }
 
         const report = await reportModel.findOne({ _id: req.params.id, user: req.user.id });
         if (!report) {
-            return res.status(404).json({ message: "Report not found." });
+            return errorResponse(res, 404, "Report not found.");
         }
 
         if (report.status === "processing") {
-            return res.status(409).json({ message: "This report is still being analyzed. Try again in a moment." });
+            return errorResponse(res, 409, "This report is still being analyzed. Try again in a moment.");
         }
         if (report.status === "failed") {
-            return res.status(409).json({ message: "This report couldn't be analyzed, so it can't be discussed yet." });
+            return errorResponse(res, 409, "This report couldn't be analyzed, so it can't be discussed yet.");
         }
 
+        // Read for context only — the write below is a single atomic $push, not a read-mutate-
+        // save on this same document, so two concurrent questions against the same report can't
+        // silently overwrite one another's turns (see predictionController.queryRiskChat for the
+        // identical fix applied there).
         const reply = await answerReportQuestionWithHistory({ report, question: question.trim() });
 
-        report.chatHistory = [
-            ...(report.chatHistory || []),
-            { role: "user", content: question.trim(), at: new Date() },
-            { role: "assistant", content: reply, at: new Date() },
-        ].slice(-40); // cap history length so the doc doesn't grow unbounded
-        await report.save();
+        await reportModel.updateOne(
+            { _id: report._id },
+            {
+                $push: {
+                    chatHistory: {
+                        $each: [
+                            { role: "user", content: question.trim(), at: new Date() },
+                            { role: "assistant", content: reply, at: new Date() },
+                        ],
+                        $slice: -40, // cap history length so the doc doesn't grow unbounded
+                    },
+                },
+            }
+        );
 
-        return res.status(200).json({ message: "OK", reply });
+        return successResponse(res, 200, "OK", null, { reply });
     } catch (error) {
         if (error.name === "CastError") {
-            return res.status(400).json({ message: "Invalid report id." });
+            return errorResponse(res, 400, "Invalid report id.");
         }
-        return res.status(500).json({
-            message: "Server error. Could not answer the question.",
-            errors: error.message,
-        });
+        return errorResponse(res, 500, "Server error. Could not answer the question.", error.message);
     }
 };

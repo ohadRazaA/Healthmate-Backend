@@ -5,6 +5,7 @@ import riskChatModel from "../models/riskChat.js";
 import { normalizeVitalsForModel, runPrediction } from "../utils/riskPrediction.js";
 import { answerRiskQuestionWithHistory } from "../utils/riskChat.js";
 import { runInBackground } from "../utils/backgroundTask.js";
+import { successResponse, errorResponse } from "../utils/apiResponse.js";
 
 // How long we're willing to hold the request open waiting for the model before we give up on
 // the synchronous path and switch to "accepted, poll for it" mode. Comfortably under Vercel's
@@ -43,11 +44,11 @@ export const triggerPrediction = async (req, res) => {
         let vital;
         if (req.body?.vitalId) {
             vital = await vitalModel.findOne({ _id: req.body.vitalId, user: req.user.id });
-            if (!vital) return res.status(404).json({ message: "Vital record not found." });
+            if (!vital) return errorResponse(res, 404, "Vital record not found.");
         } else {
             vital = await vitalModel.findOne({ user: req.user.id }).sort({ createdAt: -1 });
             if (!vital) {
-                return res.status(400).json({ message: "No vitals on file yet. Add vitals before requesting a prediction." });
+                return errorResponse(res, 400, "No vitals on file yet. Add vitals before requesting a prediction.");
             }
         }
 
@@ -55,7 +56,7 @@ export const triggerPrediction = async (req, res) => {
         try {
             normalized = normalizeVitalsForModel(vital.toObject());
         } catch (err) {
-            return res.status(400).json({ message: err.message });
+            return errorResponse(res, 400, err.message);
         }
 
         const record = await predictionModel.create({
@@ -71,18 +72,19 @@ export const triggerPrediction = async (req, res) => {
         if (outcome?.timedOut) {
             // Keep it alive past this response (Vercel-safe) or just let it run (local server).
             await runInBackground(work);
-            return res.status(202).json({
-                message: "Prediction started. Poll GET /health/predict/latest for the result.",
-                data: { _id: record._id, status: "pending" },
-            });
+            return successResponse(
+                res,
+                202,
+                "Prediction started. Poll GET /health/predict/latest for the result.",
+                { _id: record._id, status: "pending" }
+            );
         }
 
-        return res.status(outcome.status === "failed" ? 502 : 201).json({
-            message: outcome.status === "failed" ? "Prediction failed." : "Prediction complete.",
-            data: outcome,
-        });
+        return outcome.status === "failed"
+            ? errorResponse(res, 502, "Prediction failed.", outcome.error, { data: outcome })
+            : successResponse(res, 201, "Prediction complete.", outcome);
     } catch (error) {
-        return res.status(500).json({ message: "Server error. Could not start prediction.", errors: error.message });
+        return errorResponse(res, 500, "Server error. Could not start prediction.", error.message);
     }
 };
 
@@ -94,21 +96,34 @@ export const getLatestPrediction = async (req, res) => {
     try {
         const record = await predictionModel.findOne({ user: req.user.id }).sort({ createdAt: -1 });
         if (!record) {
-            return res.status(200).json({ message: "No prediction yet.", data: null });
+            return successResponse(res, 200, "No prediction yet.", null);
         }
-        return res.status(200).json({ message: "OK", data: record });
+        return successResponse(res, 200, "OK", record);
     } catch (error) {
-        return res.status(500).json({ message: "Server error. Could not retrieve prediction.", errors: error.message });
+        return errorResponse(res, 500, "Server error. Could not retrieve prediction.", error.message);
     }
 };
 
-// GET /api/health/risk-chat/history
+// GET /api/health/risk-chat/history?vitalId=...
+// One chat thread per vital, not per user — pass ?vitalId= to load an older vital's
+// conversation; omit it to get the thread for the user's most recent vitals (the common case,
+// e.g. on dashboard load). Returns `vitalId` alongside the history so the frontend knows which
+// vital the returned messages actually belong to.
 export const getRiskChatHistory = async (req, res) => {
     try {
-        const chat = await riskChatModel.findOne({ user: req.user.id });
-        return res.status(200).json({ message: "OK", data: chat?.chatHistory || [] });
+        let vitalId = req.query.vitalId;
+        if (!vitalId) {
+            const latestVital = await vitalModel.findOne({ user: req.user.id }).sort({ createdAt: -1 });
+            if (!latestVital) {
+                return successResponse(res, 200, "No vitals yet.", [], { vitalId: null });
+            }
+            vitalId = latestVital._id;
+        }
+
+        const chat = await riskChatModel.findOne({ user: req.user.id, vital: vitalId });
+        return successResponse(res, 200, "OK", chat?.chatHistory || [], { vitalId });
     } catch (error) {
-        return res.status(500).json({ message: "Server error. Could not retrieve chat history.", errors: error.message });
+        return errorResponse(res, 500, "Server error. Could not retrieve chat history.", error.message);
     }
 };
 
@@ -116,11 +131,15 @@ export const getRiskChatHistory = async (req, res) => {
 // Body: { question, reportId? }
 // Dual context: latest vitals (always) + the selected report (optional). If reportId is omitted,
 // missing, or fails to load, we gracefully degrade to vitals-only — chat still works.
+//
+// The chat thread is scoped to the user's *current* latest vital record — every new vitals entry
+// gets its own RiskChat doc (created lazily, on first message against it), so a fresh set of
+// vitals always starts a fresh conversation instead of carrying old context forward.
 export const queryRiskChat = async (req, res) => {
     try {
         const { question, reportId } = req.body;
         if (!question || !question.trim()) {
-            return res.status(400).json({ message: "A question is required." });
+            return errorResponse(res, 400, "A question is required.");
         }
 
         const [latestVital, latestPrediction] = await Promise.all([
@@ -128,11 +147,12 @@ export const queryRiskChat = async (req, res) => {
             predictionModel.findOne({ user: req.user.id }).sort({ createdAt: -1 }),
         ]);
 
+        if (!latestVital) {
+            return errorResponse(res, 400, "Add vitals before chatting about your risk assessment.");
+        }
         if (!latestPrediction || latestPrediction.status !== "completed") {
             // Key requirement: don't allow chat without prediction context.
-            return res.status(409).json({
-                message: "A completed risk prediction is required before chatting. Add vitals and try again.",
-            });
+            return errorResponse(res, 409, "A completed risk prediction is required before chatting. Add vitals and try again.");
         }
 
         let report = null;
@@ -146,26 +166,44 @@ export const queryRiskChat = async (req, res) => {
             }
         }
 
-        let chat = await riskChatModel.findOne({ user: req.user.id });
-        if (!chat) chat = new riskChatModel({ user: req.user.id, chatHistory: [] });
+        // Read prior turns for context only — NOT as the basis for the write below. Reading
+        // then unconditionally overwriting `chatHistory` via .save() is a classic lost-update
+        // race: two rapid messages (or two tabs) both read the same starting array, and whichever
+        // .save() lands second silently discards the other's turn. The read here only feeds the
+        // AI prompt; the actual append is a single atomic $push further down, so concurrent
+        // requests each append their own turns instead of overwriting one another.
+        const existingChat = await riskChatModel.findOne({ user: req.user.id, vital: latestVital._id });
 
         const reply = await answerRiskQuestionWithHistory({
             vitals: latestVital,
             prediction: latestPrediction,
             report,
-            chatHistory: chat.chatHistory,
+            chatHistory: existingChat?.chatHistory || [],
             question: question.trim(),
         });
 
-        chat.chatHistory = [
-            ...chat.chatHistory,
-            { role: "user", content: question.trim(), reportId: report?._id || null, at: new Date() },
-            { role: "assistant", content: reply, reportId: report?._id || null, at: new Date() },
-        ].slice(-40);
-        await chat.save();
+        await riskChatModel.findOneAndUpdate(
+            { user: req.user.id, vital: latestVital._id },
+            {
+                $push: {
+                    chatHistory: {
+                        $each: [
+                            { role: "user", content: question.trim(), reportId: report?._id || null, at: new Date() },
+                            { role: "assistant", content: reply, reportId: report?._id || null, at: new Date() },
+                        ],
+                        $slice: -40, // cap history length so the doc doesn't grow unbounded
+                    },
+                },
+            },
+            { upsert: true, new: true, setDefaultsOnInsert: true }
+        );
 
-        return res.status(200).json({ message: "OK", reply, usedReportFallback: reportFallback });
+        return successResponse(res, 200, "OK", null, {
+            reply,
+            vitalId: latestVital._id,
+            usedReportFallback: reportFallback,
+        });
     } catch (error) {
-        return res.status(500).json({ message: "Server error. Could not answer the question.", errors: error.message });
+        return errorResponse(res, 500, "Server error. Could not answer the question.", error.message);
     }
 };

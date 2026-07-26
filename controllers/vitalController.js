@@ -1,5 +1,5 @@
 import vitalModel from "../models/vital.js";
-import userModel from "../models/userModel.js";
+import { successResponse, errorResponse } from "../utils/apiResponse.js";
 
 export const addVital = async (req, res) => {
   try {
@@ -20,47 +20,29 @@ export const addVital = async (req, res) => {
 
     const savedVital = await newVital.save();
 
-    await userModel.findByIdAndUpdate(req.user.id, {
-      $push: { vitals: savedVital._id },
-    });
+    // NOTE: no longer $push-ing this id onto user.vitals — that array was removed from
+    // userModel (see models/userModel.js). vitalModel already carries `user`, which is all
+    // getDashboard/getTimeline/predictionController need to query it directly.
 
-    return res.status(201).json({
-      message: "Vital signs added successfully.",
-      data: savedVital,
-    });
+    return successResponse(res, 201, "Vital signs added successfully.", savedVital);
   } catch (error) {
-    let errors = {};
     if (error.name === "ValidationError") {
+      const errors = {};
       Object.keys(error.errors).forEach((field) => {
         errors[field] = error.errors[field].message;
       });
-      return res.status(400).json({
-        message: "Validation failed.",
-        errors,
-      });
+      return errorResponse(res, 400, "Validation failed.", errors);
     }
-    return res.status(500).json({
-      message: "Server error. Could not add vital signs.",
-      errors: error.message,
-    });
+    return errorResponse(res, 500, "Server error. Could not add vital signs.", error.message);
   }
-}
+};
 
 // Get all vitals
 export const getVitals = async (req, res) => {
   try {
     const vitals = await vitalModel.find({ user: req.user.id }).sort({ createdAt: -1 });
-
-    return res.status(200).json({
-      message: "Vital signs retrieved successfully.",
-      data: vitals,
-    });
+    return successResponse(res, 200, "Vital signs retrieved successfully.", vitals);
   } catch (error) {
-    return res.status(500).json({
-      message: "Server error. Could not retrieve vital signs.",
-      errors: { general: error.message },
-    });
+    return errorResponse(res, 500, "Server error. Could not retrieve vital signs.", { general: error.message });
   }
 };
-
-
