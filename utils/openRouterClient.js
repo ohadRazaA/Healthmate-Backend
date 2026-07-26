@@ -160,7 +160,10 @@ async function requestOnce({
     }
 
     const body = {
-        model: process.env.OPENROUTER_MODEL?.trim() || DEFAULT_MODEL,
+        model: process.env.OPENROUTER_MODEL1?.trim() || 
+               process.env.OPENROUTER_MODEL2?.trim() ||
+               process.env.OPENROUTER_MODEL3?.trim() ||
+               process.env.OPENROUTER_MODEL4?.trim(),
         messages,
         temperature,
         max_tokens: maxTokens,
