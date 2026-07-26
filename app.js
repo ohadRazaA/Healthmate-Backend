@@ -14,7 +14,17 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-dbConnection();
+app.use(async (req, res, next) => {
+  try {
+    await dbConnection();
+    next();
+  } catch (error) {
+    res.status(503).json({
+      success: false,
+      message: "Database connection is not available right now. Please try again in a moment.",
+    });
+  }
+});
 
 
 app.use("/api/auth", authRoutes);
