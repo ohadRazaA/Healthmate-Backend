@@ -1,6 +1,7 @@
 import express from 'express';
 import { configDotenv } from "dotenv";
 import cors from "cors";
+import helmet from "helmet";
 import dbConnection from './config/db.js';
 import authRoutes from "./routes/authRoutes.js";
 import vitalRoutes from "./routes/Health/vitalRoutes.js";
@@ -11,6 +12,7 @@ import userRoutes from "./routes/userRoutes.js";
 configDotenv();
 
 const app = express();
+app.use(helmet())
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));

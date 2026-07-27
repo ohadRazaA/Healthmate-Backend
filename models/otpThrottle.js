@@ -14,5 +14,7 @@ const otpThrottleSchema = new mongoose.Schema(
     { timestamps: true }
 );
 
+otpThrottleSchema.index({ updatedAt: 1 }, { expireAfterSeconds: 3600 });
+
 const otpThrottleModel = mongoose.model("OtpThrottle", otpThrottleSchema);
 export default otpThrottleModel;

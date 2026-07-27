@@ -16,5 +16,7 @@ const vitalSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+vitalSchema.index({ user: 1, createdAt: -1 });
+
 const vitalModel = mongoose.model("Vital", vitalSchema);
 export default vitalModel;

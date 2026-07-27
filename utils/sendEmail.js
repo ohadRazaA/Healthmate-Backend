@@ -38,6 +38,8 @@ const sendOtpEmail = async (user, subject, templateBuilder) => {
 
   await transporter.sendMail(mailOptions);
 
+  await OTPModel.updateMany({ email: user, isUsed: false }, { $set: { isUsed: true } });
+
   await OTPModel.create({
     otp,
     email: user,

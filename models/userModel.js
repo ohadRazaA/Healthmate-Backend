@@ -35,5 +35,10 @@ const userSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+userSchema.index(
+  { createdAt: 1 },
+  { expireAfterSeconds: 172800, partialFilterExpression: { isVerified: false } }
+);
+
 const userModel = mongoose.model("user", userSchema);
 export default userModel;
