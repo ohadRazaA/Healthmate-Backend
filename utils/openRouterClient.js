@@ -15,6 +15,7 @@ async function requestOnce({
     maxTokens,
     responseFormat,
     reasoning,
+    model,
 }) {
     const apiKey = process.env.OPENROUTER_API_KEY?.trim();
 
@@ -25,7 +26,11 @@ async function requestOnce({
     }
 
     const body = {
-        model: process.env.OPENROUTER_MODEL1?.trim() || 
+        // An explicit `model` (used for image analysis — see reportAnalysis.js) wins over the
+        // configured text-model chain, since that chain may point at a model with no vision
+        // support at all.
+        model: model?.trim() ||
+               process.env.OPENROUTER_MODEL1?.trim() || 
                process.env.OPENROUTER_MODEL2?.trim() ||
                process.env.OPENROUTER_MODEL3?.trim() ||
                process.env.OPENROUTER_MODEL4?.trim(),
@@ -87,6 +92,7 @@ export async function callOpenRouter({
     responseFormat,
     reasoning = false,
     maxRetries = 1,
+    model,
 }) {
     let attempt = 0;
     let currentMaxTokens = maxTokens;
@@ -99,6 +105,7 @@ export async function callOpenRouter({
                 maxTokens: currentMaxTokens,
                 responseFormat,
                 reasoning,
+                model,
             });
         } catch (err) {
             const retry =

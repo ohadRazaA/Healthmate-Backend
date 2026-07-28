@@ -3,6 +3,8 @@ import bcrypt from 'bcrypt';
 import jwt from "jsonwebtoken";
 import OTPModel from "../models/otp.js";
 import otpThrottleModel from "../models/otpThrottle.js";
+import tokenBlacklistModel from "../models/tokenBlacklist.js";
+import { hashToken } from "../utils/tokenHash.js";
 import { sendMail, sendPasswordResetMail } from "../utils/sendEmail.js";
 import { successResponse, errorResponse } from "../utils/apiResponse.js";
 import { configDotenv } from "dotenv";
@@ -293,7 +295,6 @@ const changePasswordController = async (req, res) => {
             return errorResponse(res, 400, "New password must be at least 8 characters long");
         }
 
-        // password has `select: false` on the schema, so it must be requested explicitly
         const user = await userModel.findById(req.user.id).select("+password");
         if (!user) {
             return errorResponse(res, 404, "User not found");
@@ -309,6 +310,9 @@ const changePasswordController = async (req, res) => {
         }
 
         user.password = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
+        // Invalidates any token issued before now (see authMiddleware) — so this
+        // password change also signs the user out of any other device/tab.
+        user.passwordChangedAt = new Date();
         await user.save();
 
         return successResponse(res, 200, "Password changed successfully.");
@@ -356,6 +360,8 @@ const resetPasswordController = async (req, res) => {
 
         const hashedPassword = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
         user.password = hashedPassword;
+        // Same as change-password: invalidates any token issued before now.
+        user.passwordChangedAt = new Date();
         await user.save();
 
         otpDoc.isUsed = true;
@@ -382,6 +388,33 @@ const getUser = async (req, res) => {
     }
 };
 
+const logoutController = async (req, res) => {
+    try {
+        const token = req.headers.authorization?.split(" ")[1];
+        if (!token) {
+            return errorResponse(res, 400, "No token provided");
+        }
+
+        // Already verified by authMiddleware, so this is just reading the claims back out —
+        // no need to verify the signature again.
+        const decoded = jwt.decode(token);
+
+        await tokenBlacklistModel.create({
+            tokenHash: hashToken(token),
+            user: req.user.id,
+            expiresAt: new Date(decoded.exp * 1000),
+        });
+
+        return successResponse(res, 200, "Logged out successfully.");
+    } catch (error) {
+        if (error.code === 11000) {
+            return successResponse(res, 200, "Logged out successfully.");
+        }
+        console.error('Logout error:', error);
+        return errorResponse(res, 500, "Server error. Please try again later.");
+    }
+};
+
 export {
     signupController,
     loginController,
@@ -390,5 +423,6 @@ export {
     changePasswordController,
     forgotPasswordController,
     resetPasswordController,
-    getUser
+    getUser,
+    logoutController
 };

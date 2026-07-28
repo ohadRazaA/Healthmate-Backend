@@ -3,6 +3,7 @@ import { configDotenv } from "dotenv";
 import cors from "cors";
 import helmet from "helmet";
 import dbConnection from './config/db.js';
+import { validateEnv } from "./utils/validateEnv.js";
 import authRoutes from "./routes/authRoutes.js";
 import vitalRoutes from "./routes/Health/vitalRoutes.js";
 import reportRoutes from "./routes/Health/reportRoutes.js";
@@ -10,6 +11,8 @@ import predictionRoutes from "./routes/Health/predictionRoutes.js";
 import userRoutes from "./routes/userRoutes.js";
 
 configDotenv();
+
+validateEnv();
 
 const app = express();
 app.use(helmet())

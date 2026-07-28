@@ -16,29 +16,6 @@ function timeoutAfter(ms) {
     return new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), ms));
 }
 
-// POST /api/health/predict
-// Body: { vitalId? }  — if omitted, uses the user's most recently saved vital.
-//
-// *** This answers "when should prediction run" ***
-// Prediction is triggered explicitly, as its own request, right after a vitals save succeeds —
-// NOT bundled into the addVital response, and NOT a silent behind-the-scenes job that just
-// happens on a timer. Two reasons:
-//   1. addVital must stay small and fast regardless of whether the model is slow/down — the vital
-//      is the source of truth and must save even if prediction fails entirely.
-//   2. Unlike the OpenRouter report analysis (which can take 5-15s and MUST be async), this model
-//      is a lightweight XGBoost classifier — inference is sub-second. The dominant risk is a cold
-//      start on the model's own Vercel deployment, not the compute itself. So we don't need a full
-//      fire-and-forget job for the common case; we can usually just answer inline.
-//
-// The endpoint is a HYBRID, so it's safe under Vercel regardless of how slow the model is on any
-// given call:
-//   - Try to finish within INLINE_WAIT_MS. If the model responds in time -> return the completed
-//     result directly (200), no extra round trip needed for the normal case.
-//   - If it's still running past INLINE_WAIT_MS (cold start, slow network) -> respond immediately
-//     with 202 + the pending prediction id, and hand the still-running promise to `waitUntil` so
-//     Vercel keeps the function alive until it finishes writing the result to the DB. The
-//     frontend then polls GET /predict/latest (same refetchInterval-while-pending pattern already
-//     used for report analysis) until status flips to completed/failed.
 export const triggerPrediction = async (req, res) => {
     try {
         let vital;

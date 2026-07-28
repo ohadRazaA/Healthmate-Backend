@@ -2,6 +2,7 @@ import fs from "fs/promises";
 import { cloudinaryUploader } from "../config/cloudinary.js";
 import reportModel from "../models/report.js";
 import { extractPdfText } from "../utils/pdfText.js";
+import { extractImageText } from "../utils/imageOcr.js";
 import { analyzeReport as runReportAnalysis } from "../utils/reportAnalysis.js";
 import { answerReportQuestionWithHistory } from "../utils/reportChat.js";
 import { runInBackground } from "../utils/backgroundTask.js";
@@ -18,23 +19,6 @@ function timeoutAfter(ms) {
     return new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), ms));
 }
 
-// POST /api/health/upload-report
-//
-// Uses disk-backed multer (see middlewares/multer.js) instead of memoryStorage — the incoming
-// file streams to a temp path on disk as multer parses it, instead of accumulating as a Buffer
-// in process heap. Under concurrent uploads or large PDFs, memoryStorage's peak RSS scales with
-// (concurrent uploads × file size); disk storage's does not, since the OS/filesystem — not the
-// Node heap — absorbs the data in flight. `cloudinaryUploader.upload(path, ...)` streams straight
-// from that temp file too, rather than us re-reading it into a buffer for the upload step.
-//
-// The one place we still read the whole file into memory is PDF text extraction below, because
-// pdf-parse's API takes a Buffer — but that's a single bounded read (capped at multer's 10MB file
-// limit) for the one request being handled, not the systemic "N concurrent uploads all buffered
-// at once before the controller even runs" problem this change fixes.
-//
-// Works unchanged on Vercel: `os.tmpdir()` (what multer's diskStorage below writes to) resolves
-// to `/tmp`, which is writable in Vercel's Node runtime (ephemeral per invocation, several hundred
-// MB available) — this is the standard place to stage a file before shipping it elsewhere.
 export const uploadReport = async (req, res) => {
     let tempFilePath = null;
     try {
@@ -58,11 +42,14 @@ export const uploadReport = async (req, res) => {
         const isPdf = req.file.mimetype === "application/pdf";
         const resourceType = isPdf ? "raw" : "image";
 
-        // For PDFs, pull out the text now so it's ready to hand to OpenRouter later — no need to
-        // re-download the file from Cloudinary when /file/:id/analyze runs.
-        const { text: extractedText, usable: pdfTextUsable } = isPdf
+        // For PDFs, pull the text layer out now (extractPdfText); for images, run local OCR
+        // (extractImageText) instead — same {text, usable} shape either way, so everything after
+        // this point (saving, analysis) doesn't need to care which path produced it. Either way
+        // it's ready to hand to OpenRouter later without re-downloading the file from Cloudinary
+        // when /file/:id/analyze runs.
+        const { text: extractedText, usable: textUsable } = isPdf
             ? await extractPdfText(await fs.readFile(tempFilePath))
-            : { text: "", usable: false };
+            : await extractImageText(tempFilePath);
 
         const result = await cloudinaryUploader.upload(tempFilePath, {
             folder: `healthmate/reports/${req.user.id}`,
@@ -82,10 +69,12 @@ export const uploadReport = async (req, res) => {
             fileType: result.resource_type,
             originalFileName: req.file.originalname,
             // Persisted now so /file/:id/analyze can run later without re-touching Cloudinary or
-            // re-parsing the PDF — upload and analysis are two independent requests/failure
+            // re-parsing the file — upload and analysis are two independent requests/failure
             // domains (see analyzeReport below).
-            extractedText: isPdf && pdfTextUsable ? extractedText : "",
-            pdfTextUsable: isPdf ? pdfTextUsable : false,
+            // NOTE: `pdfTextUsable` now also covers OCR'd images, not just PDFs — kept the
+            // existing field name rather than a schema migration for a rename.
+            extractedText: textUsable ? extractedText : "",
+            pdfTextUsable: textUsable,
             isImageUpload: !isPdf,
             // Upload is done as soon as this saves — analysis is a separate step the frontend
             // triggers right after (or the user retries later), not something kicked off here.
@@ -242,4 +231,4 @@ export const queryReport = async (req, res) => {
         }
         return errorResponse(res, 500, "Server error. Could not answer the question.", error.message);
     }
-};
+};  

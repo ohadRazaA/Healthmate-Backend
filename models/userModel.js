@@ -20,6 +20,7 @@ const userSchema = new mongoose.Schema(
     },
     isVerified: { type: Boolean, default: false },
     TwoFAEnabled: { type: Boolean, default: false },
+    passwordChangedAt: { type: Date },
     avatar: {
       type: String,
       default: "https://res.cloudinary.com/doxunnujg/image/upload/v1766140938/hi_fk5gyf.png",

@@ -47,23 +47,23 @@ function buildUserMessage({ extractedText, reportType, title, notes, isImageUplo
         intro += `User-provided context (symptoms/notes): ${notes.trim()}\n\n`;
     }
 
-    if (isImageUpload) {
-        return (
-            intro +
-            "This report was uploaded as an image. Image analysis is not yet supported — only PDF text " +
-            "extraction is available for now. Explain this plainly in the summary and leave the other lists empty."
-        );
-    }
-
     if (extractedText) {
         return intro + `Extracted report text:\n"""${extractedText}"""`;
     }
 
+    // No usable text either way — the wording differs slightly by source so the summary makes
+    // sense to the person reading it (a blurry photo vs. a scanned PDF with no text layer are
+    // different problems to fix on re-upload).
+    const unreadableReason = isImageUpload
+        ? "No readable text could be extracted from this image (OCR). The photo/scan may be blurry, " +
+          "low-resolution, poorly lit, or at an angle that makes the text hard to read."
+        : "No readable text could be extracted from this PDF (likely a scanned document with no text layer).";
+
     return (
         intro +
-        "No readable text could be extracted from this PDF (likely a scanned document with no text layer). " +
-        "Explain plainly in the summary that the file couldn't be read clearly, and ask the user to re-upload " +
-        "a text-based PDF or a clearer copy. Leave the other lists empty."
+        unreadableReason +
+        " Explain plainly in the summary that the file couldn't be read clearly, and ask the user to " +
+        "re-upload a clearer copy. Leave the other lists empty."
     );
 }
 
